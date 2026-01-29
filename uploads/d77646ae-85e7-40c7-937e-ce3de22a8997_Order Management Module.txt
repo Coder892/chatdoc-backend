@@ -1,0 +1,1612 @@
+Order Management Module
+
+
+-->> Database
+
+
+
+CREATE TABLE orders (
+    order_id INT AUTO_INCREMENT PRIMARY KEY,
+    product_id INT NOT NULL,
+    buyer_id VARCHAR(50) NOT NULL,
+    seller_port_id VARCHAR(50) NOT NULL,
+    order_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    total_amount DECIMAL(10,2) NOT NULL,
+    status ENUM('pending', 'shipped', 'delivered', 'cancelled') DEFAULT 'pending',
+    delivery_address VARCHAR(200) NOT NULL,
+    
+    CONSTRAINT fk_orders_product FOREIGN KEY (product_id) REFERENCES product(product_id) ON DELETE CASCADE,
+    CONSTRAINT fk_orders_seller FOREIGN KEY (seller_port_id) REFERENCES users(port_id) ON DELETE CASCADE
+);
+
+CREATE TABLE orders_backup (
+    backup_id INT AUTO_INCREMENT PRIMARY KEY,
+    order_id INT,
+    product_id INT,
+    buyer_id VARCHAR(50),
+    seller_port_id VARCHAR(50),
+    total_amount DECIMAL(10,2),
+    status ENUM('pending','shipped','delivered','cancelled'),
+    delivery_address VARCHAR(200),
+    action_type ENUM('INSERT','UPDATE','DELETE'),
+    action_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+
+DELIMITER $$
+CREATE PROCEDURE sp_order_status_summary()
+BEGIN
+    SELECT status, COUNT(*) AS total
+    FROM orders
+    GROUP BY status;
+END $$
+DELIMITER ;
+
+
+DELIMITER $$
+CREATE PROCEDURE sp_low_stock_products(IN p_threshold INT)
+BEGIN
+    SELECT product_id, product_name, quantity
+    FROM product
+    WHERE quantity <= p_threshold
+    ORDER BY quantity ASC;
+END $$
+DELIMITER ;
+
+
+
+DELIMITER $$
+
+CREATE PROCEDURE create_order (
+    IN p_product_id INT,
+    IN p_buyer_id VARCHAR(50),
+    IN p_seller_port_id VARCHAR(50),
+    IN p_delivery_address VARCHAR(200)
+)
+BEGIN
+    DECLARE product_price DECIMAL(10,2);
+    DECLARE available_qty INT;
+
+    -- Get product price and quantity
+    SELECT price, quantity
+    INTO product_price, available_qty
+    FROM product
+    WHERE product_id = p_product_id;
+
+    -- Check stock availability
+    IF available_qty <= 0 THEN
+        SIGNAL SQLSTATE '45000'
+        SET MESSAGE_TEXT = 'Product is out of stock';
+    ELSE
+        INSERT INTO orders (
+            product_id,
+            buyer_id,
+            seller_port_id,
+            total_amount,
+            delivery_address
+        )
+        VALUES (
+            p_product_id,
+            p_buyer_id,
+            p_seller_port_id,
+            product_price,
+            p_delivery_address
+        );
+    END IF;
+END $$
+
+DELIMITER ;
+
+DELIMITER $$
+
+CREATE PROCEDURE sp_count_orders_by_seller(
+    IN p_seller_port_id VARCHAR(50),
+    OUT total INT
+)
+BEGIN
+    SELECT COUNT(*)
+    INTO total
+    FROM orders
+    WHERE seller_port_id = p_seller_port_id;
+END $$
+
+DELIMITER ;
+
+DELIMITER $$
+
+CREATE PROCEDURE update_order_status (
+    IN p_order_id INT,
+    IN p_status ENUM('pending', 'shipped', 'delivered', 'cancelled')
+)
+BEGIN
+    UPDATE orders
+    SET status = p_status
+    WHERE order_id = p_order_id;
+END $$
+
+DELIMITER ;
+
+DELIMITER $$
+
+CREATE PROCEDURE delete_order (
+    IN p_order_id INT
+)
+BEGIN
+    DELETE FROM orders
+    WHERE order_id = p_order_id;
+END $$
+
+DELIMITER ;
+
+DELIMITER $$
+
+CREATE PROCEDURE search_orders(
+    IN p_order_id VARCHAR(20),
+    IN p_buyer_id VARCHAR(50),
+    IN p_seller_id VARCHAR(50),
+    IN p_status VARCHAR(20)
+)
+BEGIN
+    SELECT 
+        o.order_id,
+        o.order_date,
+        o.status,
+        o.total_amount,
+        o.delivery_address,
+        p.product_id,
+        buyer.port_id AS buyer_id,
+        seller.port_id AS seller_id
+    FROM orders o
+    JOIN product p ON o.product_id = p.product_id
+    JOIN users buyer ON o.buyer_id = buyer.port_id
+    JOIN users seller ON o.seller_port_id = seller.port_id
+    WHERE
+        (p_order_id IS NULL OR o.order_id = p_order_id)
+        AND (p_buyer_id IS NULL OR o.buyer_id = p_buyer_id)
+        AND (p_seller_id IS NULL OR o.seller_port_id = p_seller_id)
+        AND (p_status IS NULL OR o.status = p_status)
+    ORDER BY o.order_date DESC;
+END $$
+
+DELIMITER ;
+
+
+DELIMITER $$
+
+CREATE PROCEDURE view_orders()
+BEGIN
+    SELECT 
+        o.order_id,
+        o.order_date,
+        o.status,
+        o.total_amount,
+        o.delivery_address,
+
+        p.product_id,
+        p.product_name,
+        p.price,
+
+        buyer.port_id AS buyer_id,
+        buyer.name AS buyer_name,
+
+        seller.port_id AS seller_id,
+        seller.name AS seller_name
+    FROM orders o
+    JOIN product p ON o.product_id = p.product_id
+    JOIN users buyer ON o.buyer_id = buyer.port_id
+    JOIN users seller ON o.seller_port_id = seller.port_id
+    ORDER BY o.order_date DESC;
+END $$
+
+DELIMITER ;
+
+
+CREATE TRIGGER after_order_insert
+AFTER INSERT ON orders
+FOR EACH ROW
+UPDATE product
+SET quantity = quantity - 1
+WHERE product_id = NEW.product_id;
+
+DELIMITER $$
+CREATE TRIGGER after_order_cancel
+AFTER UPDATE ON orders
+FOR EACH ROW
+BEGIN
+    IF OLD.status <> 'cancelled' AND NEW.status = 'cancelled' THEN
+        UPDATE product
+        SET quantity = quantity + 1
+        WHERE product_id = NEW.product_id;
+    END IF;
+END$$
+DELIMITER ;
+
+CREATE TRIGGER after_order_delete
+AFTER DELETE ON orders
+FOR EACH ROW
+UPDATE product
+SET quantity = quantity + 1
+WHERE product_id = OLD.product_id;
+
+
+DELIMITER $$
+
+CREATE TRIGGER orders_after_insert
+AFTER INSERT ON orders
+FOR EACH ROW
+BEGIN
+    INSERT INTO orders_backup
+    VALUES (NULL, NEW.order_id, NEW.product_id, NEW.buyer_id,
+            NEW.seller_port_id, NEW.total_amount, NEW.status,
+            NEW.delivery_address, 'INSERT', NOW());
+END $$
+
+CREATE TRIGGER orders_after_update
+AFTER UPDATE ON orders
+FOR EACH ROW
+BEGIN
+    INSERT INTO orders_backup
+    VALUES (NULL, NEW.order_id, NEW.product_id, NEW.buyer_id,
+            NEW.seller_port_id, NEW.total_amount, NEW.status,
+            NEW.delivery_address, 'UPDATE', NOW());
+END $$
+
+CREATE TRIGGER orders_after_delete
+AFTER DELETE ON orders
+FOR EACH ROW
+BEGIN
+    INSERT INTO orders_backup
+    VALUES (NULL, OLD.order_id, OLD.product_id, OLD.buyer_id,
+            OLD.seller_port_id, OLD.total_amount, OLD.status,
+            OLD.delivery_address, 'DELETE', NOW());
+END $$
+
+DELIMITER ;
+
+
+-->>GetConnection.java
+
+package db_config;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+
+public class GetConnection {
+	public static Connection getConnection() {
+		try {
+			Class.forName("com.mysql.jdbc.Driver");
+		} catch (ClassNotFoundException e) {
+			// TODO Auto-generated catch block
+			e.printStackTrace();
+		}
+		Connection connection = null;
+		try {
+			connection = DriverManager.getConnection("jdbc:mysql://localhost:3306/import_export_erp", "root", "");
+		} catch (SQLException e) {
+			// TODO Auto-generated catch block
+			e.printStackTrace();
+		}
+		return connection;
+	}
+}
+
+
+-->> order.jsp
+
+<%@ page language="java" contentType="text/html; charset=UTF-8"
+    pageEncoding="UTF-8"
+    import="java.util.List, model.OrderPojo, model.ProductPojo, model.UserPojo"%>
+    
+    
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Orders | Import–Export ERP</title>
+<link
+    href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css"
+    rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+
+<style>
+:root {
+    --deep-navy: #061E29;
+    --ocean-blue: #1D546D;
+    --seafoam-teal: #5F9598;
+    --light-gray: #F8FAFC;
+    --text-dark: #1E293B;
+    --text-light: #64748B;
+}
+
+body {
+    background-color: var(--light-gray);
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+}
+
+/* ================= SIDEBAR ================= */
+.sidebar {
+    width: 240px;
+    min-height: 100vh;
+    background-color: white;
+    border-right: 1px solid rgba(203, 213, 225, 0.5);
+    position: fixed;
+    z-index: 100;
+}
+
+.sidebar-header {
+    padding: 24px;
+    border-bottom: 1px solid rgba(203, 213, 225, 0.3);
+}
+
+.sidebar-logo {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    color: var(--deep-navy);
+    font-weight: 600;
+    font-size: 1.1rem;
+}
+
+.sidebar-logo i {
+    color: var(--ocean-blue);
+}
+
+.sidebar-nav {
+    padding: 20px 16px;
+}
+
+.sidebar-link {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: 8px;
+    color: var(--text-light);
+    text-decoration: none;
+    font-size: 0.95rem;
+    margin-bottom: 4px;
+    transition: all 0.2s ease;
+}
+
+.sidebar-link:hover {
+    background-color: rgba(31, 84, 109, 0.05);
+    color: var(--ocean-blue);
+}
+
+.sidebar-link.active {
+    background-color: rgba(31, 84, 109, 0.1);
+    color: var(--ocean-blue);
+    font-weight: 500;
+}
+
+.sidebar-footer {
+    position: absolute;
+    bottom: 0;
+    width: 100%;
+    padding: 20px;
+    border-top: 1px solid rgba(203, 213, 225, 0.3);
+    background-color: white;
+}
+
+/* ================= MAIN CONTENT ================= */
+.main {
+    margin-left: 240px;
+    padding: 0;
+    min-height: 100vh;
+    background-color: var(--light-gray);
+}
+
+/* ================= TOP NAVBAR ================= */
+.top-navbar {
+    background-color: white;
+    padding: 0 32px;
+    height: 72px;
+    border-bottom: 1px solid rgba(203, 213, 225, 0.3);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.page-title h1 {
+    font-size: 1.5rem;
+    font-weight: 600;
+    color: var(--text-dark);
+    margin: 0;
+}
+
+.user-profile {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+}
+
+.user-info {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.user-avatar {
+    width: 40px;
+    height: 40px;
+    background: linear-gradient(135deg, var(--ocean-blue),
+        var(--seafoam-teal));
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: white;
+    font-weight: 600;
+    font-size: 1.1rem;
+}
+
+/* ================= CONTENT ================= */
+.content {
+    padding: 32px;
+}
+
+.section-header {
+    margin-bottom: 24px;
+}
+
+.section-header h2 {
+    font-size: 1.5rem;
+    font-weight: 600;
+    color: var(--text-dark);
+    margin: 0 0 4px 0;
+}
+
+.section-header p {
+    color: var(--text-light);
+    font-size: 0.9rem;
+    margin: 0;
+}
+
+/* ================= CARDS ================= */
+.card {
+    background-color: white;
+    border-radius: 12px;
+    border: 1px solid rgba(203, 213, 225, 0.3);
+    margin-bottom: 24px;
+}
+
+.card-header {
+    background-color: white;
+    border-bottom: 1px solid rgba(203, 213, 225, 0.3);
+    padding: 20px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.card-header h3 {
+    font-size: 1.1rem;
+    font-weight: 600;
+    color: var(--text-dark);
+    margin: 0;
+}
+
+.search-container {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+}
+
+.search-box {
+    position: relative;
+    width: 250px;
+}
+
+.search-box input {
+    width: 100%;
+    padding: 8px 16px 8px 40px;
+    border: 1px solid rgba(203, 213, 225, 0.5);
+    border-radius: 8px;
+    font-size: 0.9rem;
+    transition: all 0.2s ease;
+}
+
+.search-box input:focus {
+    outline: none;
+    border-color: var(--ocean-blue);
+    box-shadow: 0 0 0 3px rgba(31, 84, 109, 0.1);
+}
+
+.search-box i {
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-light);
+}
+
+.search-type {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.search-type label {
+    font-size: 0.85rem;
+    color: var(--text-light);
+    margin: 0;
+}
+
+.search-type select {
+    padding: 6px 12px;
+    border: 1px solid rgba(203, 213, 225, 0.5);
+    border-radius: 6px;
+    font-size: 0.85rem;
+    background-color: white;
+    color: var(--text-dark);
+}
+
+.search-type select:focus {
+    outline: none;
+    border-color: var(--ocean-blue);
+}
+
+.clear-search {
+    background: none;
+    border: none;
+    color: var(--text-light);
+    cursor: pointer;
+    padding: 4px 8px;
+    font-size: 0.85rem;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: 4px;
+}
+
+.clear-search:hover {
+    color: var(--ocean-blue);
+    background-color: rgba(31, 84, 109, 0.05);
+}
+
+/* ================= TABLES ================= */
+.table {
+    background-color: white;
+    margin-bottom: 0;
+}
+
+.table thead th {
+    background-color: rgba(31, 84, 109, 0.1);
+    color: var(--text-dark);
+    border: none;
+    padding: 12px;
+    font-weight: 600;
+    font-size: 0.85rem;
+}
+
+.table tbody tr {
+    border-bottom: 1px solid rgba(203, 213, 225, 0.2);
+}
+
+.table tbody tr:hover {
+    background-color: rgba(95, 149, 152, 0.05);
+}
+
+.table tbody td {
+    padding: 12px;
+    color: var(--text-dark);
+    font-size: 0.9rem;
+    vertical-align: middle;
+}
+
+/* Search highlight */
+.highlight {
+    background-color: rgba(255, 235, 59, 0.3);
+    padding: 2px 4px;
+    border-radius: 2px;
+    font-weight: 600;
+}
+
+/* ================= BADGES ================= */
+.badge {
+    padding: 4px 8px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    border-radius: 4px;
+}
+
+.badge-pending {
+    background-color: rgba(245, 158, 11, 0.1);
+    color: #F59E0B;
+}
+
+.badge-shipped {
+    background-color: rgba(59, 130, 246, 0.1);
+    color: #3B82F6;
+}
+
+.badge-delivered {
+    background-color: rgba(16, 185, 129, 0.1);
+    color: #10B981;
+}
+
+.badge-cancelled {
+    background-color: rgba(239, 68, 68, 0.1);
+    color: #EF4444;
+}
+
+/* ================= BUTTONS ================= */
+.btn-outline-primary {
+    color: var(--ocean-blue);
+    border: 1px solid var(--ocean-blue);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 0.85rem;
+    transition: all 0.2s ease;
+}
+
+.btn-outline-primary:hover {
+    background-color: var(--ocean-blue);
+    color: white;
+}
+
+.btn-outline-danger {
+    color: #dc3545;
+    border: 1px solid #dc3545;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 0.85rem;
+    transition: all 0.2s ease;
+}
+
+.btn-outline-danger:hover {
+    background-color: #dc3545;
+    color: white;
+}
+
+/* ================= MODALS ================= */
+.modal-content {
+    border-radius: 12px;
+    border: none;
+}
+
+.modal-header {
+    background-color: var(--ocean-blue);
+    color: white;
+    border-radius: 12px 12px 0 0;
+    padding: 20px;
+    border-bottom: none;
+}
+
+.modal-header .btn-close {
+    filter: brightness(0) invert(1);
+}
+
+/* No results message */
+.no-results {
+    display: none;
+    text-align: center;
+    padding: 40px 20px;
+    color: var(--text-light);
+}
+
+.no-results i {
+    font-size: 3rem;
+    margin-bottom: 16px;
+    color: rgba(203, 213, 225, 0.8);
+}
+
+/* ================= RESPONSIVE ================= */
+@media (max-width: 1024px) {
+    .sidebar {
+        width: 200px;
+    }
+    .main {
+        margin-left: 200px;
+    }
+}
+
+@media (max-width: 768px) {
+    .sidebar {
+        width: 70px;
+    }
+    .sidebar-header span, .sidebar-link span {
+        display: none;
+    }
+    .sidebar-logo {
+        justify-content: center;
+    }
+    .sidebar-link {
+        justify-content: center;
+        padding: 12px;
+    }
+    .main {
+        margin-left: 70px;
+    }
+    .content {
+        padding: 20px;
+    }
+    .top-navbar {
+        padding: 0 20px;
+    }
+    
+    .card-header {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 16px;
+    }
+    
+    .search-container {
+        width: 100%;
+        flex-direction: column;
+        align-items: flex-start;
+    }
+    
+    .search-box {
+        width: 100%;
+    }
+}
+
+@media (max-width: 576px) {
+    .search-type {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+}
+</style>
+</head>
+
+<body>
+
+    <%
+    UserPojo loggedUser = (UserPojo) session.getAttribute("user");
+    if (loggedUser == null) {
+        response.sendRedirect("login.jsp");
+        return;
+    }
+    
+    List<OrderPojo> orders = (List<OrderPojo>) request.getAttribute("orders");
+    %>
+
+    <div class="sidebar">
+        <div class="sidebar-header">
+            <div class="sidebar-logo">
+                <i class="fas fa-ship"></i> <span>Import–Export ERP</span>
+            </div>
+        </div>
+
+        <nav class="sidebar-nav">
+            <a href="DashboardController" class="sidebar-link">
+                <i class="fas fa-tachometer-alt"></i> <span>Dashboard</span>
+            </a>
+            <a href="ProductController" class="sidebar-link">
+                <i class="fas fa-box"></i> <span>Products</span>
+            </a>
+            <a href="OrderController" class="sidebar-link active">
+                <i class="fas fa-clipboard-list"></i> <span>Orders</span>
+            </a>
+            <a href="ReportedController" class="sidebar-link">
+                <i class="fas fa-flag"></i> <span>Reported Products</span>
+            </a>
+        </nav>
+
+        <div class="sidebar-footer">
+            <a href="profile.jsp" class="sidebar-link">
+                <i class="fas fa-user"></i> <span>Profile</span>
+            </a>
+            <a href="logout.jsp" class="sidebar-link text-danger">
+                <i class="fas fa-sign-out-alt"></i> <span>Logout</span>
+            </a>
+        </div>
+    </div>
+
+    <div class="main">
+        <header class="top-navbar">
+            <div class="page-title">
+                <h1>Orders</h1>
+            </div>
+
+            <div class="user-profile">
+                <div class="user-info">
+                    <div class="user-avatar">
+                        <%= loggedUser.getName().substring(0, 1).toUpperCase() %>
+                    </div>
+                    <div>
+                        <strong><%= loggedUser.getName() %></strong><br>
+                        <small class="text-muted"><%= loggedUser.getPort_id() %></small>
+                    </div>
+                </div>
+            </div>
+        </header>
+
+        <div class="content">
+            <%
+            String alertType = (String) request.getAttribute("alertType");
+            String alertMessage = (String) request.getAttribute("alertMessage");
+            if (alertMessage != null) {
+            %>
+            <div class="alert alert-<%=alertType != null ? alertType : "info"%> alert-dismissible fade show" role="alert">
+                <i class="fas fa-<%= "success".equals(alertType) ? "check" : "info"%> me-2"></i>
+                <%=alertMessage%>
+                <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+            </div>
+            <%
+            }
+            %>
+
+            <div class="card">
+                <div class="card-header">
+                    <h3>All Orders</h3>
+                    <div class="search-container">
+                        <div class="search-box">
+                            <i class="fas fa-search"></i>
+                            <input type="text" id="searchInput" placeholder="Search orders...">
+                        </div>
+                        <div class="search-type">
+                            <label for="searchType">Search by:</label>
+                            <select id="searchType">
+                                <option value="orderId">Order ID</option>
+                                <option value="productId">Product ID</option>
+                            </select>
+                        </div>
+                        <button class="clear-search" id="clearSearch" style="display: none;">
+                            <i class="fas fa-times"></i> Clear
+                        </button>
+                    </div>
+                </div>
+                <div class="card-body p-0">
+                    <div class="table-responsive">
+                        <table class="table" id="ordersTable">
+                            <thead>
+                                <tr>
+                                    <th>Order ID</th>
+                                    <th>Product ID</th>
+                                    <th>Buyer</th>
+                                    <th>Seller</th>
+                                    <th>Amount</th>
+                                    <th>Status</th>
+                                    <th>Date</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="ordersTableBody">
+                                <%
+                                if (orders != null && !orders.isEmpty()) {
+                                    for (OrderPojo o : orders) {
+                                        String status = o.getStatus();
+                                        boolean isFinal = "delivered".equals(status) || "cancelled".equals(status);
+                                %>
+                                <tr data-order-id="<%= o.getOrderId() %>" data-product-id="<%= o.getProductId() %>">
+                                    <td class="fw-bold order-id">#<%= o.getOrderId() %></td>
+                                    <td class="product-id"><%= o.getProductId() %></td>
+                                    <td><%= o.getBuyerId() %></td>
+                                    <td><%= o.getSellerPortId() %></td>
+                                    <td class="fw-bold">₹<%= o.getTotalAmount() %></td>
+                                    <td>
+                                        <span class="badge badge-<%= status %>">
+                                            <%= status %>
+                                        </span>
+                                    </td>
+                                    <td><%= o.getOrderDate() %></td>
+                                    <td>
+                                        <button class="btn-outline-primary btn-sm" 
+                                            onclick="openViewModal(<%= o.getOrderId() %>, '<%= o.getProductId() %>', '<%= o.getBuyerId() %>', '<%= o.getSellerPortId() %>', '<%= o.getTotalAmount() %>', '<%= status %>', '<%= o.getDeliveryAddress() != null ? o.getDeliveryAddress() : "" %>', '<%= o.getOrderDate() %>')">
+                                            <i class="fas fa-eye me-1"></i> View
+                                        </button>
+                                        
+                                        <%
+                                        if (!isFinal && loggedUser.getPort_id().equals(o.getSellerPortId())) {
+                                        %>
+                                        <button class="btn-outline-primary btn-sm" 
+                                            onclick="openEditModal(<%= o.getOrderId() %>, '<%= status %>')">
+                                            <i class="fas fa-edit me-1"></i> Edit
+                                        </button>
+                                        <%
+                                        }
+                                        %>
+                                        
+                                        <%
+                                        if ("pending".equals(status)) {
+                                        %>
+                                        <button class="btn-outline-danger btn-sm" 
+                                            onclick="confirmDelete(<%= o.getOrderId() %>)">
+                                            <i class="fas fa-trash me-1"></i> Delete
+                                        </button>
+                                        <%
+                                        }
+                                        %>
+                                    </td>
+                                </tr>
+                                <%
+                                    }
+                                } else {
+                                %>
+                                <tr id="noOrdersRow">
+                                    <td colspan="8" class="text-center py-4">
+                                        <i class="fas fa-clipboard-list text-muted mb-3 d-block" style="font-size: 2rem;"></i>
+                                        <p class="text-muted">No orders found</p>
+                                    </td>
+                                </tr>
+                                <%
+                                }
+                                %>
+                            </tbody>
+                        </table>
+                        <div id="noResults" class="no-results">
+                            <i class="fas fa-search"></i>
+                            <h4>No matching orders found</h4>
+                            <p>Try a different search term</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- View Modal -->
+    <div class="modal fade" id="viewModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="fas fa-eye me-2"></i>Order Details</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="mb-3">
+                        <label class="form-label">Order ID</label>
+                        <input type="text" class="form-control" id="viewOrderId" readonly>
+                    </div>
+                    
+                    <div class="mb-3">
+                        <label class="form-label">Product ID</label>
+                        <input type="text" class="form-control" id="viewProductId" readonly>
+                    </div>
+                    
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Buyer ID</label>
+                            <input type="text" class="form-control" id="viewBuyerId" readonly>
+                        </div>
+                        
+                        <div class="col-md-6 mb-3">
+                            <label class="form-label">Seller ID</label>
+                            <input type="text" class="form-control" id="viewSellerId" readonly>
+                        </div>
+                    </div>
+                    
+                    <div class="mb-3">
+                        <label class="form-label">Amount</label>
+                        <input type="text" class="form-control" id="viewAmount" readonly>
+                    </div>
+                    
+                    <div class="mb-3">
+                        <label class="form-label">Status</label>
+                        <input type="text" class="form-control" id="viewStatus" readonly>
+                    </div>
+                    
+                    <div class="mb-3">
+                        <label class="form-label">Address</label>
+                        <textarea class="form-control" id="viewAddress" rows="2" readonly></textarea>
+                    </div>
+                    
+                    <div class="mb-3">
+                        <label class="form-label">Date</label>
+                        <input type="text" class="form-control" id="viewDate" readonly>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Edit Modal -->
+    <div class="modal fade" id="editModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="fas fa-edit me-2"></i>Update Status</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <form action="OrderController" method="post" onsubmit="return confirmEdit()">
+                    <input type="hidden" name="action" value="updateStatus">
+                    <input type="hidden" name="orderId" id="editOrderId">
+                    
+                    <div class="modal-body">
+                        <div class="mb-3">
+                            <label class="form-label">Order ID</label>
+                            <input type="text" class="form-control" id="editOrderIdDisplay" readonly>
+                        </div>
+                        
+                        <div class="mb-3">
+                            <label class="form-label">Current Status</label>
+                            <input type="text" class="form-control" id="editCurrentStatus" readonly>
+                        </div>
+                        
+                        <div class="mb-3">
+                            <label class="form-label">New Status</label>
+                            <select class="form-select" name="status" required>
+                                <option value="pending">Pending</option>
+                                <option value="shipped">Shipped</option>
+                                <option value="delivered">Delivered</option>
+                                <option value="cancelled">Cancelled</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                        <button type="submit" class="btn btn-primary">
+                            <i class="fas fa-save me-2"></i> Update
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- Delete Modal -->
+    <div class="modal fade" id="deleteModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title"><i class="fas fa-trash me-2"></i>Delete Order</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <form action="OrderController" method="post" onsubmit="return confirmDeleteSubmit()">
+                    <input type="hidden" name="action" value="delete">
+                    <input type="hidden" name="orderId" id="deleteOrderId">
+                    
+                    <div class="modal-body">
+                        <p>Are you sure you want to delete this order?</p>
+                        <p class="text-muted small">This action cannot be undone.</p>
+                    </div>
+                    
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+                        <button type="submit" class="btn btn-danger">
+                            <i class="fas fa-trash me-2"></i> Delete
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+
+    <script>
+        // Store original table rows
+        let originalRows = [];
+        
+        // Initialize when DOM is loaded
+        document.addEventListener('DOMContentLoaded', function() {
+            const tableBody = document.getElementById('ordersTableBody');
+            originalRows = Array.from(tableBody.querySelectorAll('tr'));
+            
+            // Set up search input event listener
+            const searchInput = document.getElementById('searchInput');
+            const searchType = document.getElementById('searchType');
+            const clearSearchBtn = document.getElementById('clearSearch');
+            const noResultsDiv = document.getElementById('noResults');
+            const noOrdersRow = document.getElementById('noOrdersRow');
+            
+            // Function to highlight text in element
+            function highlightText(element, text) {
+                if (!text) return element.innerHTML;
+                
+                const regex = new RegExp(`(${text})`, 'gi');
+                return element.innerHTML.replace(regex, '<span class="highlight">$1</span>');
+            }
+            
+            // Function to perform search
+            function performSearch() {
+                const searchTerm = searchInput.value.trim().toLowerCase();
+                const searchBy = searchType.value;
+                
+                if (searchTerm === '') {
+                    // Clear search
+                    clearSearch();
+                    return;
+                }
+                
+                let hasResults = false;
+                const tableBody = document.getElementById('ordersTableBody');
+                
+                // Hide the "no orders" row if it exists
+                if (noOrdersRow) {
+                    noOrdersRow.style.display = 'none';
+                }
+                
+                // Show/hide rows based on search
+                originalRows.forEach(row => {
+                    if (row.id === 'noOrdersRow') {
+                        row.style.display = 'none';
+                        return;
+                    }
+                    
+                    let searchValue = '';
+                    if (searchBy === 'orderId') {
+                        const orderIdCell = row.querySelector('.order-id');
+                        searchValue = orderIdCell ? orderIdCell.textContent.toLowerCase() : '';
+                    } else if (searchBy === 'productId') {
+                        const productIdCell = row.querySelector('.product-id');
+                        searchValue = productIdCell ? productIdCell.textContent.toLowerCase() : '';
+                    }
+                    
+                    // Check if search term matches
+                    if (searchValue.includes(searchTerm)) {
+                        row.style.display = '';
+                        hasResults = true;
+                        
+                        // Highlight matching text
+                        if (searchBy === 'orderId') {
+                            const orderIdCell = row.querySelector('.order-id');
+                            orderIdCell.innerHTML = highlightText(orderIdCell, searchTerm);
+                        } else if (searchBy === 'productId') {
+                            const productIdCell = row.querySelector('.product-id');
+                            productIdCell.innerHTML = highlightText(productIdCell, searchTerm);
+                        }
+                    } else {
+                        row.style.display = 'none';
+                    }
+                });
+                
+                // Show clear button
+                clearSearchBtn.style.display = 'flex';
+                
+                // Show/hide no results message
+                if (hasResults) {
+                    noResultsDiv.style.display = 'none';
+                } else {
+                    noResultsDiv.style.display = 'block';
+                }
+            }
+            
+            // Function to clear search
+            function clearSearch() {
+                searchInput.value = '';
+                clearSearchBtn.style.display = 'none';
+                
+                // Restore original rows
+                const tableBody = document.getElementById('ordersTableBody');
+                
+                // Show all rows except "no orders" row
+                originalRows.forEach(row => {
+                    if (row.id === 'noOrdersRow') {
+                        // Check if there are any orders
+                        const hasOrders = originalRows.some(r => r.id !== 'noOrdersRow');
+                        row.style.display = hasOrders ? 'none' : '';
+                    } else {
+                        row.style.display = '';
+                        
+                        // Remove highlighting
+                        const orderIdCell = row.querySelector('.order-id');
+                        const productIdCell = row.querySelector('.product-id');
+                        
+                        if (orderIdCell) {
+                            orderIdCell.innerHTML = orderIdCell.textContent;
+                        }
+                        if (productIdCell) {
+                            productIdCell.innerHTML = productIdCell.textContent;
+                        }
+                    }
+                });
+                
+                // Hide no results message
+                noResultsDiv.style.display = 'none';
+            }
+            
+            // Event listeners
+            searchInput.addEventListener('input', performSearch);
+            searchType.addEventListener('change', function() {
+                if (searchInput.value.trim() !== '') {
+                    performSearch();
+                }
+            });
+            
+            clearSearchBtn.addEventListener('click', clearSearch);
+            
+            // Also trigger search on Enter key
+            searchInput.addEventListener('keyup', function(event) {
+                if (event.key === 'Enter') {
+                    performSearch();
+                }
+            });
+        });
+        
+        // Modal functions (existing code)
+        function openViewModal(orderId, productId, buyerId, sellerId, amount, status, address, date) {
+            document.getElementById('viewOrderId').value = '#' + orderId;
+            document.getElementById('viewProductId').value = productId;
+            document.getElementById('viewBuyerId').value = buyerId;
+            document.getElementById('viewSellerId').value = sellerId;
+            document.getElementById('viewAmount').value = '₹' + amount;
+            document.getElementById('viewStatus').value = status;
+            document.getElementById('viewAddress').value = address;
+            document.getElementById('viewDate').value = date;
+            
+            const viewModal = new bootstrap.Modal(document.getElementById('viewModal'));
+            viewModal.show();
+        }
+        
+        function openEditModal(orderId, currentStatus) {
+            document.getElementById('editOrderId').value = orderId;
+            document.getElementById('editOrderIdDisplay').value = '#' + orderId;
+            document.getElementById('editCurrentStatus').value = currentStatus;
+            
+            const editModal = new bootstrap.Modal(document.getElementById('editModal'));
+            editModal.show();
+        }
+        
+        function confirmDelete(orderId) {
+            document.getElementById('deleteOrderId').value = orderId;
+            
+            const deleteModal = new bootstrap.Modal(document.getElementById('deleteModal'));
+            deleteModal.show();
+        }
+        
+        function confirmEdit() {
+            return confirm('Are you sure you want to update the order status?');
+        }
+        
+        function confirmDeleteSubmit() {
+            return confirm('Are you absolutely sure? This action cannot be undone.');
+        }
+    </script>
+</body>
+</html>
+
+
+-->> OrderController.java
+
+
+package controller;
+
+import java.io.IOException;
+import java.util.List;
+
+import javax.servlet.ServletException;
+import javax.servlet.annotation.WebServlet;
+import javax.servlet.http.HttpServlet;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+import model.OrderPojo;
+import model.ProductPojo;
+
+@WebServlet("/OrderController")
+public class OrderController extends HttpServlet {
+
+	private static final long serialVersionUID = 1L;
+
+	// ============================
+	// CREATE / UPDATE / DELETE
+	// ============================
+	@Override
+	protected void doPost(HttpServletRequest request, HttpServletResponse response)
+			throws ServletException, IOException {
+
+		String action = request.getParameter("action");
+		System.out.println("[DEBUG] OrderController POST action: " + action);
+
+		OrderPojo order = new OrderPojo();
+
+		try {
+			if ("create".equalsIgnoreCase(action)) {
+
+				String buyerId = request.getParameter("buyerId");
+				String address = request.getParameter("deliveryAddress");
+
+				String[] productIds = request.getParameterValues("productId");
+				String[] sellerIds = request.getParameterValues("sellerPortId");
+
+				if (productIds != null && sellerIds != null) {
+					for (int i = 0; i < productIds.length; i++) {
+
+						OrderPojo pojo = new OrderPojo();
+						pojo.setProductId(Integer.parseInt(productIds[i]));
+						pojo.setSellerPortId(sellerIds[i]);
+						pojo.setBuyerId(buyerId);
+						pojo.setDeliveryAddress(address);
+
+						pojo.create();
+					}
+				}
+
+				request.setAttribute("alertMessage", "Order(s) placed successfully");
+				request.setAttribute("alertType", "success");
+			} else if ("updateStatus".equalsIgnoreCase(action)) {
+
+				order.setOrderId(Integer.parseInt(request.getParameter("orderId")));
+				order.setStatus(request.getParameter("status"));
+
+				order.updateStatus();
+			} else if ("delete".equalsIgnoreCase(action)) {
+
+				order.setOrderId(Integer.parseInt(request.getParameter("orderId")));
+				order.delete();
+			}
+
+		} catch (Exception e) {
+			e.printStackTrace();
+		}
+
+		// PRG pattern
+		response.sendRedirect("OrderController");
+	}
+
+	// ============================
+	// VIEW ALL ORDERS
+	// ============================
+	@Override
+	protected void doGet(HttpServletRequest request, HttpServletResponse response)
+			throws ServletException, IOException {
+
+		try {
+			// 1️⃣ FETCH PRODUCTS
+			List<ProductPojo> products = ProductPojo.getAllProducts(); // or ProductOperationsImp().getAllProducts()
+
+			request.setAttribute("products", products);
+
+			// 2️⃣ FETCH ORDERS
+			List<OrderPojo> orders = OrderPojo.getAll();
+
+			request.setAttribute("orders", orders);
+
+		} catch (Exception e) {
+			e.printStackTrace();
+			request.setAttribute("alertMessage", "Error loading order page");
+			request.setAttribute("alertType", "danger");
+		}
+
+		request.getRequestDispatcher("order.jsp").forward(request, response);
+	}
+
+}
+
+
+-->> OrderPojo.java
+
+
+package model;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.List;
+
+import operationsImp.OrderOperationsImp;
+
+public class OrderPojo {
+
+	private int orderId;
+	private int productId;
+	private String buyerId;
+	private String sellerPortId;
+	private LocalDateTime orderDate;
+	private BigDecimal totalAmount;
+	private String status;
+	private String deliveryAddress;
+
+	// ===== GETTERS & SETTERS ONLY =====
+
+	public int getOrderId() {
+		return orderId;
+	}
+
+	public void setOrderId(int orderId) {
+		this.orderId = orderId;
+	}
+
+	public int getProductId() {
+		return productId;
+	}
+
+	public void setProductId(int productId) {
+		this.productId = productId;
+	}
+
+	public String getBuyerId() {
+		return buyerId;
+	}
+
+	public void setBuyerId(String buyerId) {
+		this.buyerId = buyerId;
+	}
+
+	public String getSellerPortId() {
+		return sellerPortId;
+	}
+
+	public void setSellerPortId(String sellerPortId) {
+		this.sellerPortId = sellerPortId;
+	}
+
+	public LocalDateTime getOrderDate() {
+		return orderDate;
+	}
+
+	public void setOrderDate(LocalDateTime orderDate) {
+		this.orderDate = orderDate;
+	}
+
+	public BigDecimal getTotalAmount() {
+		return totalAmount;
+	}
+
+	public void setTotalAmount(BigDecimal totalAmount) {
+		this.totalAmount = totalAmount;
+	}
+
+	public String getStatus() {
+		return status;
+	}
+
+	public void setStatus(String status) {
+		this.status = status;
+	}
+
+	public String getDeliveryAddress() {
+		return deliveryAddress;
+	}
+
+	public void setDeliveryAddress(String deliveryAddress) {
+		this.deliveryAddress = deliveryAddress;
+	}
+	
+    public void create() {
+        new OrderOperationsImp().createOrder(this);
+    }
+
+    public void updateStatus() {
+        new OrderOperationsImp().updateOrderStatus(this);
+    }
+
+    public void delete() {
+        new OrderOperationsImp().deleteOrder(this);
+    }
+
+    public static List<OrderPojo> getAll() {
+        return new OrderOperationsImp().getAllOrders();
+    }
+
+}
+
+
+-->> OrderOperationsImp.java
+
+
+package operationsImp;
+
+import java.sql.CallableStatement;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.util.ArrayList;
+import java.util.List;
+
+import db_config.GetConnection;
+import model.OrderPojo;
+import operations.OrderOperations;
+
+public class OrderOperationsImp implements OrderOperations {
+
+    // =========================================
+    // Create Order
+    // Calls: create_order
+    // =========================================
+    @Override
+    public void createOrder(OrderPojo pojo) {
+        String sql = "{CALL create_order(?,?,?,?)}";
+
+        try (Connection con = GetConnection.getConnection();
+             CallableStatement cs = con.prepareCall(sql)) {
+
+            cs.setInt(1, pojo.getProductId());
+            cs.setString(2, pojo.getBuyerId());
+            cs.setString(3, pojo.getSellerPortId());
+            cs.setString(4, pojo.getDeliveryAddress());
+
+            cs.execute();
+            System.out.println("Order created successfully.");
+
+        } catch (Exception e) {
+            System.out.println("Create order failed: " + e.getMessage());
+        }
+    }
+
+    // =========================================
+    // Update Order Status
+    // Calls: update_order_status
+    // =========================================
+    @Override
+    public void updateOrderStatus(OrderPojo pojo) {
+        String sql = "{CALL update_order_status(?,?)}";
+
+        try (Connection con = GetConnection.getConnection();
+             CallableStatement cs = con.prepareCall(sql)) {
+
+            cs.setInt(1, pojo.getOrderId());
+            cs.setString(2, pojo.getStatus()); // pending/shipped/delivered/cancelled
+
+            cs.execute();
+            System.out.println("Order status updated successfully.");
+
+        } catch (Exception e) {
+            System.out.println("Update order status failed: " + e.getMessage());
+        }
+    }
+
+    // =========================================
+    // Delete Order
+    // Calls: delete_order
+    // =========================================
+    @Override
+    public void deleteOrder(OrderPojo pojo) {
+        String sql = "{CALL delete_order(?)}";
+
+        try (Connection con = GetConnection.getConnection();
+             CallableStatement cs = con.prepareCall(sql)) {
+
+            cs.setInt(1, pojo.getOrderId());
+            cs.execute();
+
+            System.out.println("Order deleted successfully.");
+
+        } catch (Exception e) {
+            System.out.println("Delete order failed: " + e.getMessage());
+        }
+    }
+
+    // =========================================
+    // View All Orders
+    // Calls: view_orders
+    // =========================================
+    @Override
+    public List<OrderPojo> getAllOrders() {
+        List<OrderPojo> list = new ArrayList<>();
+        String sql = "{CALL view_orders()}";
+
+        try (Connection con = GetConnection.getConnection();
+             CallableStatement cs = con.prepareCall(sql);
+             ResultSet rs = cs.executeQuery()) {
+
+            while (rs.next()) {
+                OrderPojo o = new OrderPojo();
+                o.setOrderId(rs.getInt("order_id"));
+                o.setOrderDate(rs.getTimestamp("order_date").toLocalDateTime());
+                o.setStatus(rs.getString("status"));
+                o.setTotalAmount(rs.getBigDecimal("total_amount"));
+                o.setDeliveryAddress(rs.getString("delivery_address"));
+
+                o.setProductId(rs.getInt("product_id"));
+                o.setBuyerId(rs.getString("buyer_id"));
+                o.setSellerPortId(rs.getString("seller_id"));
+
+                list.add(o);
+            }
+
+        } catch (Exception e) {
+            System.out.println("Fetch orders failed: " + e.getMessage());
+        }
+
+        return list;
+    }
+}
+
+
+-->> OrderOperations.java
+
+
+package operations;
+
+import java.util.List;
+
+import model.OrderPojo;
+
+public interface OrderOperations {
+	void createOrder(OrderPojo pojo);
+
+	void updateOrderStatus(OrderPojo pojo) ;
+
+	void deleteOrder(OrderPojo pojo) ;
+
+	List<OrderPojo> getAllOrders() ;
+}
+
